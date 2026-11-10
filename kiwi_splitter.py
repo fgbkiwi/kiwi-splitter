@@ -189,18 +189,147 @@ def pick_installer_asset(assets: List[Dict[str, Any]]) -> Optional[Dict[str, Any
     return candidates[0]
 
 
+_USER_SHADOW_DESKTOP = "kiwi-splitter.desktop"
+_USER_SHADOW_MARKERS = (
+    "/.local/bin/kiwi-splitter",
+    "/.local/opt/kiwi-splitter",
+)
+
+
+class DebInstallCancelled(Exception):
+    """O usuário recusou a senha de administrador ou fechou o diálogo do sistema."""
+
+
+def installer_download_dir() -> str:
+    """Pasta gravável onde o instalador baixado fica até ser executado."""
+    if sys.platform.startswith("linux"):
+        cache_root = os.environ.get("XDG_CACHE_HOME") or os.path.join(
+            os.path.expanduser("~"), ".cache"
+        )
+        path = os.path.join(cache_root, "kiwi-splitter", "updates")
+    else:
+        path = os.path.join(tempfile.gettempdir(), "kiwi-splitter-updates")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def _user_desktop_path(home: str) -> str:
+    return os.path.join(home, ".local", "share", "applications", _USER_SHADOW_DESKTOP)
+
+
+def _desktop_file_shadows_system_package(desktop_path: str) -> bool:
+    try:
+        with open(desktop_path, "r", encoding="utf-8", errors="replace") as handle:
+            text = handle.read()
+    except OSError:
+        return False
+    return any(marker in text for marker in _USER_SHADOW_MARKERS)
+
+
+def user_local_install_shadows_system(home: Optional[str] = None) -> bool:
+    """True quando o atalho em ~/.local aponta para a cópia antiga, e não para /usr/bin."""
+    home_path = os.path.abspath(home or os.path.expanduser("~"))
+    return _desktop_file_shadows_system_package(_user_desktop_path(home_path))
+
+
+def retire_user_local_install(home: Optional[str] = None) -> bool:
+    """Remove a cópia em ~/.local que o menu prefere ao pacote do sistema.
+
+    Um arquivo com o mesmo nome em ``~/.local/share/applications`` esconde
+    ``/usr/share/applications``. Se ele ainda aponta para ``~/.local/opt``,
+    o menu continua abrindo a versão anterior depois do ``apt install``.
+    """
+    home_path = os.path.abspath(home or os.path.expanduser("~"))
+    desktop = _user_desktop_path(home_path)
+    if not _desktop_file_shadows_system_package(desktop):
+        return False
+
+    try:
+        os.remove(desktop)
+    except OSError:
+        pass
+
+    launcher = os.path.join(home_path, ".local", "bin", "kiwi-splitter")
+    try:
+        with open(launcher, "r", encoding="utf-8", errors="replace") as handle:
+            launcher_text = handle.read()
+        if "/.local/opt/kiwi-splitter" in launcher_text:
+            os.remove(launcher)
+    except OSError:
+        pass
+
+    opt_dir = os.path.join(home_path, ".local", "opt", "kiwi-splitter")
+    if os.path.isfile(os.path.join(opt_dir, "kiwi_splitter.py")):
+        shutil.rmtree(opt_dir, ignore_errors=True)
+
+    icons_root = os.path.join(home_path, ".local", "share", "icons")
+    if os.path.isdir(icons_root):
+        for dirpath, _dirnames, _filenames in os.walk(icons_root):
+            if os.path.basename(dirpath) != "apps":
+                continue
+            icon = os.path.join(dirpath, "kiwi-splitter.png")
+            if os.path.isfile(icon):
+                try:
+                    os.remove(icon)
+                except OSError:
+                    pass
+
+    applications_dir = os.path.join(home_path, ".local", "share", "applications")
+    update_db = shutil.which("update-desktop-database")
+    if update_db and os.path.isdir(applications_dir):
+        subprocess.run([update_db, "-q", applications_dir], check=False)
+    icon_cache = shutil.which("gtk-update-icon-cache")
+    hicolor = os.path.join(icons_root, "hicolor")
+    if icon_cache and os.path.isdir(hicolor):
+        subprocess.run(
+            [icon_cache, "-f", "-t", hicolor],
+            check=False,
+            capture_output=True,
+        )
+    return True
+
+
+def install_deb_package(installer_path: str) -> None:
+    """Instala o .deb com apt.
+
+    No Pop!_OS, ``xdg-open`` de um ``.deb`` abre a Loja COSMIC (ou o
+    compactador de arquivos). Nenhum dos dois substitui o pacote que o
+    menu de aplicativos executa.
+    """
+    path = os.path.abspath(installer_path)
+    if not os.path.isfile(path):
+        raise FileNotFoundError(path)
+    try:
+        os.chmod(path, 0o644)
+    except OSError:
+        pass
+
+    apt = shutil.which("apt-get")
+    pkexec = shutil.which("pkexec")
+    if not apt or not pkexec:
+        raise RuntimeError(
+            "Não encontrei apt-get e pkexec para instalar o pacote.\n"
+            f"Instale manualmente com:\nsudo apt install {path}"
+        )
+
+    proc = subprocess.run(
+        [pkexec, apt, "install", "-y", path],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode in (126, 127):
+        raise DebInstallCancelled()
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        if len(detail) > 1200:
+            detail = detail[-1200:]
+        raise RuntimeError(
+            detail or f"A instalação terminou com código {proc.returncode}."
+        )
+
+
 def launch_downloaded_installer(installer_path: str) -> None:
-    """Abre o instalador. No Linux o asset da Release é um pacote .deb."""
-    if sys.platform.startswith("linux") and installer_path.lower().endswith(".deb"):
-        xdg_open = shutil.which("xdg-open")
-        if xdg_open:
-            subprocess.Popen([xdg_open, installer_path])
-            return
-        apt = shutil.which("apt")
-        pkexec = shutil.which("pkexec")
-        if apt and pkexec:
-            subprocess.Popen([pkexec, apt, "install", "-y", installer_path])
-            return
+    """Abre o instalador do Windows. No Linux a instalação é install_deb_package."""
     subprocess.Popen([installer_path], shell=False)
 
 def normalize_desc(s: str) -> str:
@@ -960,7 +1089,7 @@ class InstallerDownloadThread(QThread):
         dest_path = ""
         try:
             safe_name = os.path.basename(self.filename) or f"{APP_NAME}-update{_installer_extension()}"
-            dest_path = os.path.join(tempfile.gettempdir(), safe_name)
+            dest_path = os.path.join(installer_download_dir(), safe_name)
             req = urllib.request.Request(
                 self.download_url,
                 headers={"User-Agent": f"{APP_NAME}/{APP_VERSION}"},
@@ -989,6 +1118,25 @@ class InstallerDownloadThread(QThread):
                 pass
             self.failed.emit(str(exc))
 
+class DebInstallThread(QThread):
+    succeeded = pyqtSignal(bool)  # havia atalho antigo em ~/.local
+    failed = pyqtSignal(str, bool)  # mensagem, cancelada
+
+    def __init__(self, installer_path: str):
+        super().__init__()
+        self.installer_path = installer_path
+
+    def run(self):
+        try:
+            had_shadow = user_local_install_shadows_system()
+            install_deb_package(self.installer_path)
+            retire_user_local_install()
+            self.succeeded.emit(had_shadow)
+        except DebInstallCancelled:
+            self.failed.emit("Instalação cancelada.", True)
+        except Exception as exc:
+            self.failed.emit(str(exc), False)
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -997,6 +1145,7 @@ class MainWindow(QMainWindow):
         self.state = AppState()
         self.update_thread = None
         self.download_thread = None
+        self.install_thread = None
         self.download_progress = None
         app_icon_path = resource_path("kiwi-splitter.ico")
         if os.path.exists(app_icon_path):
@@ -1310,6 +1459,14 @@ class MainWindow(QMainWindow):
 
     def on_update_available(self, remote_version: str, filename: str, download_url: str):
         self.log(f"Nova versão disponível: {remote_version} (atual: {APP_VERSION}).")
+        if sys.platform.startswith("linux"):
+            action = (
+                "Deseja baixar e instalar agora?\n"
+                "O sistema pede a senha de administrador para substituir "
+                "a versão aberta pelo menu de aplicativos."
+            )
+        else:
+            action = "Deseja baixar e executar o instalador agora?"
         reply = QMessageBox.question(
             self,
             "Atualização disponível",
@@ -1317,7 +1474,7 @@ class MainWindow(QMainWindow):
                 f"Há uma nova versão do {APP_NAME}.\n\n"
                 f"Versão instalada: {APP_VERSION}\n"
                 f"Versão disponível: {remote_version}\n\n"
-                "Deseja baixar e executar o instalador agora?\n"
+                f"{action}\n"
                 f"(Também disponível em {GITHUB_RELEASES_PAGE})"
             ),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -1381,6 +1538,9 @@ class MainWindow(QMainWindow):
             self.download_progress.close()
             self.download_progress = None
         self.log(f"Instalador baixado em: {installer_path}")
+        if sys.platform.startswith("linux") and installer_path.lower().endswith(".deb"):
+            self._start_deb_install(installer_path)
+            return
         try:
             launch_downloaded_installer(installer_path)
         except Exception as exc:
@@ -1407,6 +1567,73 @@ class MainWindow(QMainWindow):
         )
         if quit_reply == QMessageBox.StandardButton.Yes:
             self.close()
+
+    def _start_deb_install(self, installer_path: str):
+        self.download_progress = QProgressDialog(
+            "Instalando a atualização…\n"
+            "Confirme a senha de administrador se o sistema solicitar.",
+            "",
+            0,
+            0,
+            self,
+        )
+        self.download_progress.setWindowTitle("Instalando atualização")
+        self.download_progress.setWindowModality(Qt.WindowModality.WindowModal)
+        self.download_progress.setMinimumDuration(0)
+        self.download_progress.setCancelButton(None)
+        self.download_progress.show()
+        self._pending_installer = installer_path
+        self.install_thread = DebInstallThread(installer_path)
+        self.install_thread.succeeded.connect(self.on_deb_install_finished)
+        self.install_thread.failed.connect(self.on_deb_install_failed)
+        self.install_thread.start()
+
+    def on_deb_install_finished(self, had_shadow: bool):
+        if self.download_progress:
+            self.download_progress.close()
+            self.download_progress = None
+        if had_shadow:
+            detail = (
+                "O atalho antigo da sua pasta de usuário foi removido. "
+                "Ele fazia o menu de aplicativos abrir a versão anterior."
+            )
+        else:
+            detail = "A versão aberta pelo menu de aplicativos foi substituída."
+        self.log("Atualização instalada.")
+        quit_reply = QMessageBox.question(
+            self,
+            "Atualização instalada",
+            (
+                "A nova versão foi instalada.\n\n"
+                f"{detail}\n\n"
+                "Para usar essa versão, feche o Kiwi-Splitter e abra de novo pelo menu.\n"
+                "Deseja fechar agora?"
+            ),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if quit_reply == QMessageBox.StandardButton.Yes:
+            self.close()
+
+    def on_deb_install_failed(self, message: str, cancelled: bool):
+        if self.download_progress:
+            self.download_progress.close()
+            self.download_progress = None
+        if cancelled:
+            self.log("Instalação da atualização cancelada.")
+            return
+        self.log(f"Falha ao instalar a atualização: {message}")
+        downloaded = getattr(self, "_pending_installer", "")
+        manual = f"\n\nPara instalar o arquivo já baixado:\nsudo apt install {downloaded}" if downloaded else ""
+        QMessageBox.warning(
+            self,
+            "Falha na instalação",
+            (
+                f"O pacote foi baixado, mas não foi instalado:\n{message}"
+                f"{manual}\n\n"
+                f"Você também pode baixar o instalador em:\n{GITHUB_RELEASES_PAGE}"
+            ),
+        )
 
     def log(self, msg: str):
         line = f"{ts()} {msg}"
@@ -1719,6 +1946,10 @@ class MainWindow(QMainWindow):
             if getattr(self, 'download_thread', None) and self.download_thread.isRunning():
                 self.download_thread.terminate()
                 self.download_thread.wait(1000)
+
+            # Não mata o apt/pkexec: interromper no meio deixa o pacote pela metade.
+            if getattr(self, 'install_thread', None) and self.install_thread.isRunning():
+                self.install_thread.wait(1500)
                 
             # Limpa todos os arrays que poderiam reter caches binários na memória do PyMuPDF
             self.state.documents.clear()
